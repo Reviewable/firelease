@@ -37,8 +37,8 @@ test('lease stats capture all transaction outcomes through the hierarchy', async
     source.transactionTries = 2;
     source.transactionPrefetchDuration = undefined;
     source.transactionDuration = 10;
-    source.beforeTransaction = task => {
-      source.beforeTransaction = undefined;
+    source.beforeLeaseTransaction = task => {
+      source.beforeLeaseTransaction = undefined;
       task.value!._lease = {expiry: source.now + 60_000};
     };
     source.addTask('contended', {payload: 'contended'});

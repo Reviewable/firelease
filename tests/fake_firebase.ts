@@ -102,9 +102,10 @@ export class FakeTaskRef {
   }
 
   transaction(
-    update: (value: FakeTaskValue | null) => FakeTaskValue | null | undefined
+    update: (value: FakeTaskValue | null) => FakeTaskValue | null | undefined,
+    options?: {prefetchValue?: boolean, timeout?: number}
   ) {
-    this.queueRef.beforeTransaction?.(this);
+    if (options?.timeout !== undefined) this.queueRef.beforeLeaseTransaction?.(this);
     const metadata: TransactionMetadata = {
       outcome: this.queueRef.transactionError ? 'error' : 'commit',
       tries: this.queueRef.transactionTries,
@@ -258,7 +259,7 @@ export class FakeQueueRef {
   transactionTries = 1;
   transactionPrefetchDuration?: number;
   transactionDuration = 0;
-  beforeTransaction?: (ref: FakeTaskRef) => void;
+  beforeLeaseTransaction?: (ref: FakeTaskRef) => void;
   fixedNow?: number;
 
   constructor(databaseName: string, readonly path: string) {

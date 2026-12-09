@@ -478,9 +478,12 @@ class Task {
         console.log(`Queue item ${this.key} processing error: ${processingError.message}`);
         processingError.level ??= 'warning';
         this.captureError(processingError, 'processing');
-        // Reset busy flag, unless we exceeded our original lease in which case we can't be sure
-        // whether another handler has already picked up the task so leave it be.
-        if (this.phase !== 'exceed') await this.ref.child('_lease/busy').set(null);
+        if (this.phase !== 'exceed') {
+          await this.updateOwnedItem(item, currentItem => {
+            delete currentItem._lease!.busy;
+            return currentItem;
+          });
+        }
       } catch (postProcessingError) {
         this.handlePostProcessingError(postProcessingError);
       }
@@ -489,13 +492,7 @@ class Task {
 
     try {
       this.phase = 'post';
-      if (_.isNil(result)) {
-        await this.ref.remove();  // common shortcut
-        return;
-      }
-      const item2 = await this.ref.transaction(itemValue => {
-        const currentItem = itemValue as LeaseItem | null;
-        if (!currentItem) return null;
+      const item2 = await this.updateOwnedItem(item, currentItem => {
         let value = _.isFunction(result) ? result(currentItem) : result;
         if (_.isNil(value)) return null;
         if (value === firelease.RETRY) {
@@ -513,11 +510,28 @@ class Task {
         }
         if (currentItem._lease) delete currentItem._lease.busy;
         return currentItem;
-      }, {prefetchValue: false}) as LeaseItem | null | undefined;
+      });
       if (item2) item._lease = item2._lease as AcquiredLease;
     } catch (postProcessingError) {
       this.handlePostProcessingError(postProcessingError);
     }
+  }
+
+  private async updateOwnedItem(
+    item: WorkerItem, update: (currentItem: LeaseItem) => LeaseItem | null
+  ) {
+    let matched = false;
+    const result = await this.ref.transaction(value => {
+      const currentItem = value as LeaseItem | null;
+      if (!currentItem || !matchesLease(item._lease, currentItem._lease)) {
+        matched = false;
+        // Verify even an empty or mismatched local snapshot. Firebase can retry with newer data.
+        return currentItem;
+      }
+      matched = true;
+      return update(currentItem);
+    }, {prefetchValue: false}) as LeaseItem | null | undefined;
+    if (matched) return result;
   }
 
   handlePostProcessingError(error: FireleaseError) {
@@ -1520,6 +1534,11 @@ function withLeaseExtensionContext(error: FireleaseError, ref: NodeFire, timeNee
   return error;
 }
 
+function matchesLease(acquired: AcquiredLease, current: Lease | undefined) {
+  return current?.expiry === acquired.expiry && current.initial === acquired.initial &&
+    current.attempts === acquired.attempts;
+}
+
 async function updateLease(item: WorkerItem, timeNeeded: Duration) {
   let error: FireleaseError | undefined;
   let timeNeededUsed: number | null = null;
@@ -1535,10 +1554,10 @@ async function updateLease(item: WorkerItem, timeNeeded: Duration) {
     } else if (!currentItem._lease) {
       error = new Error('Task recreated, unable to extend lease.');
       error.firelease = {code: 'recreated'};
-    } else if (item._lease.expiry !== currentItem._lease.expiry) {
+    } else if (!matchesLease(item._lease, currentItem._lease)) {
       error = new Error('Task leased by another worker, unable to extend lease.');
       error.firelease = {code: 'stolen'};
-    } else if (currentItem._lease.expiry <= now) {
+    } else if (item._lease.expiry <= now) {
       error = new Error('Lease expired, unable to extend.');
       error.firelease = {code: 'lost'};
     } else {

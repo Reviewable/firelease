@@ -255,6 +255,8 @@ paths concurrently.
   * An epoch in milliseconds greater than 1000000000000 at which the task should be tried.
   * A function that takes the task as argument and returns one of the values above.  This function
     will be executed in a transaction to ensure atomicity.
+  Firelease checks the acquired lease before applying a result or releasing a failed worker's
+  busy flag, so stale workers leave replacement tasks untouched.
   All of these values can also be wrapped in a promise.
 
 

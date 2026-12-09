@@ -219,7 +219,7 @@ test('pings bypass jitter, training, affinity, and application callbacks', async
       source.omitTransactionMetadata = tries === undefined;
       source.transactionTries = tries ?? 1;
       let transactions = 0;
-      source.beforeTransaction = () => {transactions++;};
+      source.beforeLeaseTransaction = () => {transactions++;};
       const unexpected = () => {assert.fail('Pings never enter application callbacks');};
       firelease.attachWorker(asNodeFire(source), {
         leaseJitter: {minWindow: 5000, maxWindow: 5000}, getAffinity: unexpected,

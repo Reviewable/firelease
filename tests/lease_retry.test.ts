@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import {test, type TestContext} from 'node:test';
 
-import firelease, {TESTABLES, type FireleaseError} from '../src';
+import firelease, {TESTABLES, type FireleaseError, type WorkerResult} from '../src';
 import {asNodeFire, FakeQueueRef, FakeSnapshot} from './fake_firebase';
 
 const START = 1_700_000_000_000;
@@ -36,11 +36,13 @@ for (const code of ['maxretry', 'timeout']) {
       const transaction = task.transaction.bind(task);
       let attempts = 0;
       t.mock.method(task, 'transaction', (
-        update: Parameters<typeof task.transaction>[0], options?: unknown
+        ...[update, options]: Parameters<typeof task.transaction>
       ) => {
-        attempts++;
-        assert.deepEqual(options, {prefetchValue: false, timeout: 15_000});
-        return transaction(update);
+        if (options?.timeout !== undefined) {
+          attempts++;
+          assert.deepEqual(options, {prefetchValue: false, timeout: 15_000});
+        }
+        return transaction(update, options);
       });
       const errors: FireleaseError[] = [];
       firelease.settings.captureError = error => {errors.push(error);};
@@ -89,6 +91,7 @@ test('processing errors identify the queue item independently of the failed oper
 
     const details = errors[0]?.firelease;
     assert.ok(details);
+    assert.equal(task.value?._lease?.busy, undefined);
     assert.deepEqual(errors, [failure]);
     assert.equal(details.itemRef, task);
     assert.notEqual(details.itemRef, failure.firebase.$ref);
@@ -99,6 +102,52 @@ test('processing errors identify the queue item independently of the failed oper
     TESTABLES.resetBetweenTests();
   }
 });
+
+for (const finish of ['throw', 'retire', 'reschedule', 'finalize'] as const) {
+  test(`a replaced worker cannot ${finish} a task it no longer owns`, async t => {
+    TESTABLES.resetBetweenTests();
+    mockClock(t);
+    try {
+      const source = new FakeQueueRef('replacement-lease', 'queue');
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => {release = resolve;});
+      const errors: FireleaseError[] = [];
+      let finalizeCalls = 0;
+      firelease.settings.captureError = error => {errors.push(error);};
+      const worker = async (): Promise<WorkerResult> => {
+        await gate;
+        switch (finish) {
+          case 'throw': throw new Error('Old worker failed');
+          case 'retire': return;
+          case 'reschedule': return START + 120_000;
+          case 'finalize': return currentItem => {
+            finalizeCalls++;
+            delete currentItem.payload;
+            return firelease.RETRY;
+          };
+        }
+      };
+      firelease.attachWorker(asNodeFire(source), {minLease: '1m'}, worker);
+      const task = source.addTask('task', {payload: 'original'});
+      await settle(t);
+      const lease = task.value?._lease;
+      assert.ok(lease?.busy);
+      const replacement = {
+        payload: 'replacement', _lease: {...lease, attempts: Number(lease.attempts) + 1}
+      };
+      source.addTask('task', replacement);
+      release();
+      await settle(t);
+
+      assert.deepEqual(firelease.listTasksInProgress(), []);
+      assert.deepEqual(task.value, replacement);
+      assert.equal(finalizeCalls, 0);
+      assert.equal(errors.length, finish === 'throw' ? 1 : 0);
+    } finally {
+      TESTABLES.resetBetweenTests();
+    }
+  });
+}
 
 for (const [kind, getAffinity] of [
   ['throwing', () => {throw new Error('Affinity unavailable');}],
@@ -231,7 +280,7 @@ for (const [random, delay] of [[0, 60_000], [0.5, 90_000], [1, 120_000]]) {
       const source = new FakeQueueRef('lease-retry-bounds', 'queue');
       source.transactionError = new Error('Lease write failed');
       let attempts = 0;
-      source.beforeTransaction = () => {attempts++;};
+      source.beforeLeaseTransaction = () => {attempts++;};
       const errors: FireleaseError[] = [];
       firelease.settings.captureError = error => {errors.push(error);};
       let workerCalls = 0;
@@ -281,7 +330,7 @@ test('cooldowns survive scans and listener replays without consuming quota', asy
     const source = new FakeQueueRef('lease-retry-replay', 'queue');
     let attempts = 0;
     let fail = true;
-    source.beforeTransaction = task => {
+    source.beforeLeaseTransaction = task => {
       if (task.key === 'z-failed') attempts++;
       source.transactionError =
         fail && task.key === 'z-failed' ? new Error('Lease failed') : undefined;
@@ -335,11 +384,13 @@ for (const priorFailures of [0, 2]) {
       let pending = !priorFailures;
       let rejectTransaction!: (error: Error) => void;
       let attempts = 0;
-      t.mock.method(task, 'transaction', update => {
+      t.mock.method(task, 'transaction', (
+        ...[update, options]: Parameters<typeof task.transaction>
+      ) => {
         attempts++;
         return pending ? new Promise<never>((resolve, reject) => {
           rejectTransaction = reject;
-        }) : transaction(update);
+        }) : transaction(update, options);
       });
       const errors: FireleaseError[] = [];
       firelease.settings.captureError = error => {errors.push(error);};
@@ -396,9 +447,11 @@ test('a reporting error after acquisition does not change the lease or retry bud
   try {
     const source = new FakeQueueRef('post-acquisition-error', 'queue');
     const task = source.child('task');
-    t.mock.method(task, 'remove', () => Promise.reject(new Error('Cleanup failed')));
+    const transaction = task.transaction.bind(task);
+    t.mock.method(task, 'transaction', (...args: Parameters<typeof task.transaction>) =>
+      args[1]?.timeout ? transaction(...args) : Promise.reject(new Error('Cleanup failed')));
     let attempts = 0;
-    source.beforeTransaction = () => {attempts++;};
+    source.beforeLeaseTransaction = () => {attempts++;};
     const errors: FireleaseError[] = [];
     firelease.settings.captureError = error => {
       if (error.message === 'Cleanup failed') throw new Error('Reporter failed');
@@ -434,7 +487,7 @@ test('a newer Firebase lease still takes precedence over the retry deadline', as
     const source = new FakeQueueRef('lease-retry-busy', 'queue');
     source.transactionError = new Error('Lease failed');
     let attempts = 0;
-    source.beforeTransaction = () => {attempts++;};
+    source.beforeLeaseTransaction = () => {attempts++;};
     firelease.settings.captureError = () => undefined;
     firelease.attachWorker(asNodeFire(source), () => undefined);
     await settle(t);
@@ -461,7 +514,7 @@ test('each task has its own quick-retry budget and recovers from a transient tim
   try {
     const source = new FakeQueueRef('independent-retry-budgets', 'queue');
     const attempts: Record<string, number> = {};
-    source.beforeTransaction = task => {
+    source.beforeLeaseTransaction = task => {
       attempts[task.key] = (attempts[task.key] ?? 0) + 1;
       source.transactionError = task.key === 'a' || attempts[task.key] === 1 ?
         new Error('Lease transaction timeout') : undefined;
@@ -505,7 +558,7 @@ for (const [idleFor, nextDelay] of [[299_999, 90_000], [300_000, 3000]]) {
       const source = new FakeQueueRef('idle-retry-history', 'queue');
       source.transactionError = new Error('Lease failed');
       let attempts = 0;
-      source.beforeTransaction = () => {attempts++;};
+      source.beforeLeaseTransaction = () => {attempts++;};
       firelease.settings.captureError = () => undefined;
       firelease.attachWorker(asNodeFire(source), () => undefined);
       await settle(t);
@@ -538,7 +591,7 @@ for (const healthyPingLatency of [1500, 5000]) {
     try {
       const source = new FakeQueueRef('ping-retry-transient', 'queue');
       let cleanupAttempts = 0;
-      source.beforeTransaction = task => {
+      source.beforeLeaseTransaction = task => {
         source.transactionError = task.key === 'ping' && task.value && ++cleanupAttempts === 1 ?
           new Error('Ping deletion failed') : undefined;
       };
@@ -583,7 +636,7 @@ for (const key of ['ping', 'task']) {
       const source = new FakeQueueRef(`${key}-retry-persistent`, 'queue');
       source.transactionError = new Error('Lease transaction failed');
       let attempts = 0;
-      source.beforeTransaction = () => {attempts++;};
+      source.beforeLeaseTransaction = () => {attempts++;};
       const blockedReports: FireleaseError[] = [];
       firelease.settings.captureError = error => {
         if (error.firelease?.code === 'queue-retries-blocked') blockedReports.push(error);
@@ -753,7 +806,7 @@ test('only fully cooling limited listeners report blockage', async t => {
     firelease.settings.captureError = error => {errors.push(error);};
     for (const kind of ['full', 'underfilled', 'partial', 'leased']) {
       const source = new FakeQueueRef(`not-blocked-${kind}`, 'queue');
-      source.beforeTransaction = task => {
+      source.beforeLeaseTransaction = task => {
         source.transactionError = task.key === 'a' ? new Error('Lease failed') : undefined;
       };
       source.addTask('a', {});
