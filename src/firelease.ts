@@ -520,10 +520,13 @@ class Task {
   private async updateOwnedItem(
     item: WorkerItem, update: (currentItem: LeaseItem) => LeaseItem | null
   ) {
+    const {expiry, initial, attempts} = item._lease;
     let matched = false;
     const result = await this.ref.transaction(value => {
       const currentItem = value as LeaseItem | null;
-      if (!currentItem || !matchesLease(item._lease, currentItem._lease)) {
+      const lease = currentItem?._lease;
+      if (!currentItem || lease?.expiry !== expiry || lease.initial !== initial ||
+          lease.attempts !== attempts) {
         matched = false;
         // Verify even an empty or mismatched local snapshot. Firebase can retry with newer data.
         return currentItem;
@@ -1534,11 +1537,6 @@ function withLeaseExtensionContext(error: FireleaseError, ref: NodeFire, timeNee
   return error;
 }
 
-function matchesLease(acquired: AcquiredLease, current: Lease | undefined) {
-  return current?.expiry === acquired.expiry && current.initial === acquired.initial &&
-    current.attempts === acquired.attempts;
-}
-
 async function updateLease(item: WorkerItem, timeNeeded: Duration) {
   let error: FireleaseError | undefined;
   let timeNeededUsed: number | null = null;
@@ -1554,10 +1552,10 @@ async function updateLease(item: WorkerItem, timeNeeded: Duration) {
     } else if (!currentItem._lease) {
       error = new Error('Task recreated, unable to extend lease.');
       error.firelease = {code: 'recreated'};
-    } else if (!matchesLease(item._lease, currentItem._lease)) {
+    } else if (item._lease.expiry !== currentItem._lease.expiry) {
       error = new Error('Task leased by another worker, unable to extend lease.');
       error.firelease = {code: 'stolen'};
-    } else if (item._lease.expiry <= now) {
+    } else if (currentItem._lease.expiry <= now) {
       error = new Error('Lease expired, unable to extend.');
       error.firelease = {code: 'lost'};
     } else {
