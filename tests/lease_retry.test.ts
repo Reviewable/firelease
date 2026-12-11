@@ -149,6 +149,75 @@ for (const finish of ['throw', 'retire', 'reschedule', 'finalize'] as const) {
   });
 }
 
+for (const outcome of [
+  {name: 'success', workerFails: false, extensionFails: false},
+  {name: 'worker failure', workerFails: true, extensionFails: false},
+  {name: 'worker and extension failure', workerFails: true, extensionFails: true}
+]) {
+  test(`a pending extension settles before task completion after ${outcome.name}`, async t => {
+    TESTABLES.resetBetweenTests();
+    mockClock(t);
+    let finishWorker!: () => void, acknowledgeExtension!: () => void;
+    const workerGate = new Promise<void>(resolve => {finishWorker = resolve;});
+    const extensionGate = new Promise<void>(resolve => {acknowledgeExtension = resolve;});
+    try {
+      const source = new FakeQueueRef('pending-extension', 'queue');
+      const task = source.child('task');
+      const originalExpiry = START + 60_000;
+      const retryAt = START + 240_000;
+      const workerError = new Error('Worker failed');
+      const extensionError = new Error('Extension failed');
+      const errors: FireleaseError[] = [];
+      let holdExtension = false;
+      let extensionFailure: unknown;
+      firelease.settings.captureError = error => {errors.push(error);};
+
+      const transact = task.transaction.bind(task);
+      t.mock.method(task, 'transaction', (...args: Parameters<typeof task.transaction>) => {
+        if (!holdExtension) return transact(...args);
+        holdExtension = false;
+        if (outcome.extensionFails) return extensionGate.then(() => {throw extensionError;});
+        // Commit the extended lease now and delay its acknowledgement to the worker.
+        return transact(...args).then(async value => {
+          await extensionGate;
+          return value;
+        });
+      });
+
+      firelease.attachWorker(asNodeFire(source), {minLease: '1m'}, async item => {
+        holdExtension = true;
+        void firelease.extendLease(item, '2m').catch(error => {extensionFailure = error;});
+        await workerGate;
+        if (outcome.workerFails) throw workerError;
+        return retryAt;
+      });
+      source.addTask('task', {payload: 'pending'});
+      await settle(t);
+      const storedExpiry = outcome.extensionFails ? originalExpiry : originalExpiry + 120_000;
+      assert.equal(task.value?._lease?.expiry, storedExpiry);
+      if (!outcome.extensionFails) await advanceTo(t, originalExpiry + 1000);
+
+      finishWorker();
+      await settle(t);
+      assert.deepEqual(firelease.listTasksInProgress(), [task.toString()]);
+      assert.equal(task.value?._lease?.busy, true);
+      acknowledgeExtension();
+      await settle(t);
+
+      assert.deepEqual(firelease.listTasksInProgress(), []);
+      assert.equal(task.value?._lease?.busy, undefined);
+      assert.equal(task.value?._lease?.expiry, outcome.workerFails ? storedExpiry : retryAt);
+      assert.deepEqual(errors, outcome.workerFails ? [workerError] : []);
+      assert.equal(extensionFailure, outcome.extensionFails ? extensionError : undefined);
+    } finally {
+      finishWorker();
+      acknowledgeExtension();
+      await settle(t);
+      TESTABLES.resetBetweenTests();
+    }
+  });
+}
+
 for (const [kind, getAffinity] of [
   ['throwing', () => {throw new Error('Affinity unavailable');}],
   ['non-string', () => 42 as unknown as string]

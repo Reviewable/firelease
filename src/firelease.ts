@@ -448,6 +448,10 @@ class Task {
       try {
         result = await this.queue.callWorker(item);
       } finally {
+        // Firebase may have committed an extension while the local lease still has the old expiry.
+        // Let the extension settle before checking the deadline or applying the worker's outcome.
+        const extension = item._lease.extendLeasePromise;
+        if (extension) await extension.catch(_.noop);
         const now = this.ref.now;
         if (now > item._lease.expiry) {
           this.phase = 'exceed';
